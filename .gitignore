@@ -1,0 +1,13 @@
+# colcon 构建产物
+/build/
+/install/
+/log/
+
+# IDE 配置
+.vscode/
+
+# 第三方依赖（按 README 说明单独 clone，不纳入本仓库）
+/src/fast_gicp/
+/src/scancontext/
+/src/small_gicp/
+/src/TEASER-plusplus/

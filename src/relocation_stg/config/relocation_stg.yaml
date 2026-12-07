@@ -1,0 +1,31 @@
+relocation_stg_node:
+  ros__parameters:
+    scan_context:
+      map_pcd_path: ""                 # 全局地图 PCD，坐标系与候选中心一致
+      candidate_centers_path: ""       # 每行一个候选雷达中心：x y z
+      scans_per_query: 10              # 累积多少条 Livox 消息后检索一次
+      max_distance: 2.0                # SC 描述子距离上限；沿用原值，当前基本不筛除
+      max_candidates: 3               # 进入后续配准的候选数量
+      map_frame_id: "map"                # 全局地图坐标系
+      publish_map_for_rviz: true       # 是否发布降采样后的全局地图供 RViz 查看
+      # SCManager 的 ring、sector、半径和雷达高度仍固定在 Scancontext.h 中。
+
+    teaserpp:
+      voxel_leaf_size: 0.5            # FPFH和配准所用点云的体素边长，米
+      normal_radius: 1.0              # 法向量搜索半径，米
+      fpfh_radius: 2.5                # FPFH 搜索半径，米
+      min_feature_points: 10          # 两侧至少各有多少个有效 FPFH 特征
+      min_correspondences: 10         # TEASER++ 至少需要多少对 FPFH 匹配
+      noise_bound: 1.0                # TEASER++ 噪声界，米
+
+    gicp:
+      num_threads: 4
+      correspondence_randomness: 20
+      max_correspondence_distance: 2.0  # GICP 优化时的对应点距离上限，米
+      max_iterations: 30
+      min_inliers: 30                 # GICP 内部有效对应点数下限
+      min_overlap: 0.2               # GICP 内部有效对应点占查询点的比例下限
+      max_geometric_distance: 1.0    # 最终位姿几何验收的最近点距离上限，米
+      min_geometric_inliers: 30       # 几何验收有效点数下限
+      min_geometric_overlap: 0.5     # 几何验收有效点比例下限
+      max_geometric_rmse: 0.5        # 几何验收 RMSE 上限，米
