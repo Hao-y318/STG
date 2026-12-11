@@ -1,5 +1,18 @@
 relocation_stg_node:
   ros__parameters:
+    # 外参值必须与实际运行的 Super-LIO 一致,用来输出
+    # relocation.extrinsic.lidar_imu: [0.155, -0.04673, 0.38025,
+    #                                 1.0, 0.0, 0.0,
+    #                                 0.0, 1.0, 0.0,
+    #                                 0.0, 0.0, 1.0]  # [t(米), R(列优先)]，LiDAR -> IMU
+    relocation.extrinsic.lidar_imu: [-0.011, -0.02329, 0.04412,
+                                    1.0, 0.0, 0.0,
+                                    0.0, 1.0, 0.0,
+                                    0.0, 0.0, 1.0]  # [t(米), R(列优先)]，LiDAR -> IMU
+    # IMU 在 map 中的初始化先验标准差；非配准精度测量。
+    relocation.initial_pose.position_stddev: [0.25, 0.25, 0.25]  # 米
+    relocation.initial_pose.rotation_stddev_deg: [5.0, 5.0, 5.0]  # 度
+
     scan_context:
       map_pcd_path: ""                 # 全局地图 PCD，坐标系与候选中心一致
       candidate_centers_path: ""       # 每行一个候选雷达中心：x y z
@@ -10,13 +23,16 @@ relocation_stg_node:
       publish_map_for_rviz: true       # 是否发布降采样后的全局地图供 RViz 查看
       # SCManager 的 ring、sector、半径和雷达高度仍固定在 Scancontext.h 中。
 
+    rviz:
+      enable: true                     # true 启动 RViz2 可视化，false 不启动
+
     teaserpp:
-      voxel_leaf_size: 0.5            # FPFH和配准所用点云的体素边长，米
-      normal_radius: 1.0              # 法向量搜索半径，米
-      fpfh_radius: 2.5                # FPFH 搜索半径，米
+      voxel_leaf_size: 0.4            # FPFH和配准所用点云的体素边长，米
+      normal_radius: 1.0              # 法向量搜索半径，米，建议为体素边长（voxel_leaf_size）的 2 倍
+      fpfh_radius: 2.0                # FPFH 搜索半径，米，建议大于normal_radius
       min_feature_points: 10          # 两侧至少各有多少个有效 FPFH 特征
       min_correspondences: 10         # TEASER++ 至少需要多少对 FPFH 匹配
-      noise_bound: 1.0                # TEASER++ 噪声界，米
+      noise_bound: 1.0                # TEASER++ 噪声界，米，不小于voxel_leaf_size
 
     gicp:
       num_threads: 4
@@ -25,7 +41,7 @@ relocation_stg_node:
       max_iterations: 30
       min_inliers: 30                 # GICP 内部有效对应点数下限
       min_overlap: 0.2               # GICP 内部有效对应点占查询点的比例下限
-      max_geometric_distance: 1.0    # 最终位姿几何验收的最近点距离上限，米
+      max_geometric_distance: 1.0    # 最终位姿几何验收的最近点距离上限，米，建议不小于voxel_leaf_size
       min_geometric_inliers: 30       # 几何验收有效点数下限
       min_geometric_overlap: 0.5     # 几何验收有效点比例下限
       max_geometric_rmse: 0.5        # 几何验收 RMSE 上限，米

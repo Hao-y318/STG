@@ -8,6 +8,8 @@
 #include<limits>
 #include<utility>
 #include<algorithm>
+#include<array>
+#include<chrono>
 
 #include"rclcpp/rclcpp.hpp"
 #include"livox_ros_driver2/msg/custom_msg.hpp"
@@ -19,18 +21,23 @@
 #include<pcl/features/fpfh_omp.h>
 #include<pcl/search/kdtree.h>
 #include<pcl/registration/correspondence_estimation.h>
-#include <pcl/common/transforms.h>
-#include <pcl_conversions/pcl_conversions.h>
+#include<pcl/common/transforms.h>
+#include<pcl_conversions/pcl_conversions.h>
+
+
 #include "sensor_msgs/msg/point_cloud2.hpp"
 
 #include <Eigen/Geometry>
-#include "geometry_msgs/msg/pose_stamped.hpp"
+#include "geometry_msgs/msg/pose_with_covariance_stamped.hpp"
+#include "std_msgs/msg/u_int8.hpp"
+
+// 先包含系统 FLANN，避免 Scancontext 引入的 OpenCV FLANN 宏影响其容器选择。
+#include<small_gicp/pcl/pcl_registration.hpp>
 
 #include"Scancontext.h"
 
 #include<teaser/registration.h>
 
-#include<small_gicp/pcl/pcl_registration.hpp>
 
 
 class RelocationStgNode : public rclcpp::Node
@@ -46,13 +53,34 @@ public:
         std::bind(&RelocationStgNode::cloud_callback, this, std::placeholders::_1));
 
       //最终配准后的位姿发布
-      pose_pub_ = this->create_publisher<geometry_msgs::msg::PoseStamped>(
-        "/relocation/pose_lidar", rclcpp::QoS(10));
+      pose_pub_ = this->create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>(
+        "/relocation/pose_imu", rclcpp::QoS(1).reliable());
+      // 0=等待位姿，1=初始化中，2=已接管，3=拒绝并请求重新检索。
+      localization_status_sub_ = this->create_subscription<std_msgs::msg::UInt8>(
+        "/lio/localization_status", rclcpp::QoS(1).reliable().transient_local(),
+        [this](std_msgs::msg::UInt8::ConstSharedPtr status) {
+          if (status->data == 2) {
+            localization_complete_ = true;
+            waiting_for_initialization_ = false;
+          } else if (status->data == 3 ||
+                     (status->data == 0 && localization_complete_)) {
+            localization_complete_ = false;
+            waiting_for_initialization_ = false;
+            accumulated_cloud_->clear();
+            accumulated_msgs_ = 0;
+          }
+        });
+      // 未收到接管确认前重发同一结果；保留原时间戳，不伪装成新的测量。
+      initial_pose_timer_ = this->create_wall_timer(std::chrono::seconds(1), [this]() {
+        if (waiting_for_initialization_ && !localization_complete_) {
+          pose_pub_->publish(pending_pose_msg_);
+        }
+      });
       
-      //最终配准后的点云发布
-      aligned_cloud_pub_ =this->create_publisher<sensor_msgs::msg::PointCloud2>(
+      //最终配准后的点云发布（transient_local 便于后启动的 RViz 查看最近一次对齐结果）
+      aligned_cloud_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>(
         "/relocation/aligned_query",
-         rclcpp::QoS(10));
+        rclcpp::QoS(1).reliable().transient_local());
                                                        
       //全局地图点云发布
       map_cloud_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>(
@@ -75,6 +103,41 @@ public:
       }
       publish_map_for_rviz_ = this->declare_parameter<bool>(
         "scan_context.publish_map_for_rviz", false); 
+
+      // 与 Super-LIO 完全相同：[tx,ty,tz,R列0,R列1,R列2]，LiDAR -> IMU。
+      const auto extrinsic_lidar_imu = this->declare_parameter<std::vector<double>>(
+        "relocation.extrinsic.lidar_imu",
+        {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0});
+      if (extrinsic_lidar_imu.size() != 12) {
+        throw std::runtime_error("relocation.extrinsic.lidar_imu requires 12 values");
+      }
+      T_imu_lidar_.translation() = Eigen::Vector3d(
+        extrinsic_lidar_imu[0], extrinsic_lidar_imu[1], extrinsic_lidar_imu[2]);
+      T_imu_lidar_.linear() = Eigen::Map<const Eigen::Matrix<double, 3, 3, Eigen::ColMajor>>(
+        extrinsic_lidar_imu.data() + 3);
+      if (!T_imu_lidar_.matrix().allFinite() ||
+          !(T_imu_lidar_.linear().transpose() * T_imu_lidar_.linear()).isApprox(
+            Eigen::Matrix3d::Identity(), 1e-5) ||
+          std::abs(T_imu_lidar_.linear().determinant() - 1.0) > 1e-5) {
+        throw std::runtime_error("relocation.extrinsic.lidar_imu must be a rigid transform");
+      }
+      const auto position_stddev = this->declare_parameter<std::vector<double>>(
+        "relocation.initial_pose.position_stddev", {0.5, 0.5, 0.5});
+      const auto rotation_stddev_deg = this->declare_parameter<std::vector<double>>(
+        "relocation.initial_pose.rotation_stddev_deg", {5.0, 5.0, 5.0});
+      if (position_stddev.size() != 3 || rotation_stddev_deg.size() != 3) {
+        throw std::runtime_error("Initial pose standard deviations require three values each");
+      }
+      for (std::size_t i = 0; i < 3; ++i) {
+        const double position_sigma = position_stddev[i];
+        const double rotation_sigma = rotation_stddev_deg[i] * std::acos(-1.0) / 180.0;
+        if (!std::isfinite(position_sigma) || position_sigma <= 0.0 ||
+            !std::isfinite(rotation_sigma) || rotation_sigma <= 0.0) {
+          throw std::runtime_error("Initial pose standard deviations must be finite and positive");
+        }
+        initial_pose_covariance_[i * 7] = position_sigma * position_sigma;
+        initial_pose_covariance_[(i + 3) * 7] = rotation_sigma * rotation_sigma;
+      }
       
       voxel_leaf_size_ = this->declare_parameter<double>("teaserpp.voxel_leaf_size", 0.5);
       normal_radius_ = this->declare_parameter<double>("teaserpp.normal_radius", 1.0);
@@ -160,6 +223,9 @@ public:
     //点云回调函数
     void cloud_callback(livox_ros_driver2::msg::CustomMsg::ConstSharedPtr msg)
     {
+      if (waiting_for_initialization_ || localization_complete_) {
+        return;
+      }
       // 将livox_ros_driver2::msg::CustomMsg类型的点云消息转换为pcl::PointCloud<pcl::PointXYZI>类型
       pcl::PointCloud<pcl::PointXYZI>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZI>());
       cloud->points.reserve(msg->points.size());
@@ -236,6 +302,18 @@ public:
       if (sc_matches_.empty()) {
         return;
       }
+
+      std::string candidate_indices;
+      for (std::size_t i = 0; i < sc_matches_.size(); ++i) {
+        if (i > 0) {
+          candidate_indices += ", ";
+        }
+        candidate_indices += std::to_string(sc_matches_[i].index);
+      }
+      RCLCPP_INFO(
+        this->get_logger(),
+        "ScanContext candidates=[%s]",
+        candidate_indices.c_str());
 
       //索引为0的点云为最优
       best_candidate_index_ = sc_matches_[0].index;
@@ -314,14 +392,6 @@ public:
           continue;
         }
 
-        RCLCPP_INFO(
-          this->get_logger(),
-          "TEASER candidate=%d, local translation=(%.2f, %.2f, %.2f)",
-          match.index,
-          solution.translation.x(),
-          solution.translation.y(),
-          solution.translation.z());
-
           Eigen::Matrix4f T_local_lidar = Eigen::Matrix4f::Identity();
           T_local_lidar.block<3, 3>(0, 0) = solution.rotation.cast<float>();
           T_local_lidar.block<3, 1>(0, 3) = solution.translation.cast<float>();
@@ -352,13 +422,6 @@ public:
           Eigen::Matrix4f T_map_lidar = T_local_lidar;
           T_map_lidar.block<3, 1>(0, 3) +=
             Eigen::Vector3f(candidate.x, candidate.y, candidate.z);
-
-          RCLCPP_INFO(
-            this->get_logger(),
-            "GICP candidate=%d, map position=(%.2f, %.2f, %.2f), inliers=%zu",
-            match.index,
-            T_map_lidar(0, 3), T_map_lidar(1, 3), T_map_lidar(2, 3),
-            reg.getRegistrationResult().num_inliers);
 
           const auto & result = reg.getRegistrationResult();      //small_gicp配准的结果
           const double overlap =static_cast<double>(result.num_inliers) / query_downsampled->size();      //result.num_inliers查询点云里有多少个点找到了符合当前距离限制的地图对应点，overlap是有效对应点占查询点云的比例
@@ -435,36 +498,53 @@ public:
         return;  // 本轮没有通过初步筛选的候选
       }
 
+      const double yaw_deg = std::atan2(
+        static_cast<double>(selected_T_map_lidar(1, 0)),
+        static_cast<double>(selected_T_map_lidar(0, 0))) * 180.0 / std::acos(-1.0);
+
       RCLCPP_INFO(
         this->get_logger(),
-        "Selected candidate=%d, position=(%.2f, %.2f, %.2f), "
-        "overlap=%.2f, mean_error=%.3f," 
-        "geometric_overlap=%.2f, geometric_rmse=%.3f",
+        "Selected candidate=%d, position=(%.4f, %.4f, %.4f), yaw=%.2f deg, "
+        "overlap=%.2f, mean_error=%.3f, geometric_overlap=%.2f, geometric_rmse=%.3f",
         tg_select_index,
         selected_T_map_lidar(0, 3),
         selected_T_map_lidar(1, 3),
         selected_T_map_lidar(2, 3),
+        yaw_deg,
         selected_overlap,
         selected_mean_error,
         selected_geometric_overlap,
         selected_geometric_rmse);
 
-      // 发布位姿消息
-      geometry_msgs::msg::PoseStamped pose_msg;
-      pose_msg.header.stamp = msg->header.stamp;
+      // 静止初始化：用最后一条扫描的结束时间作为查询参考时刻。
+      // 多帧仍未做运动补偿，接管完成前必须保持车辆静止。
+      uint32_t max_offset_time = 0;
+      for (const auto & point : msg->points) {
+        max_offset_time = std::max(max_offset_time, point.offset_time);
+      }
+      Eigen::Isometry3d T_map_lidar = Eigen::Isometry3d::Identity();
+      T_map_lidar.matrix() = selected_T_map_lidar.cast<double>();
+      const Eigen::Isometry3d T_map_imu = T_map_lidar * T_imu_lidar_.inverse();
+      geometry_msgs::msg::PoseWithCovarianceStamped pose_msg;
+      pose_msg.header.stamp = rclcpp::Time(msg->header.stamp) +
+        rclcpp::Duration::from_nanoseconds(max_offset_time);
       pose_msg.header.frame_id = map_frame_id_;
 
-      pose_msg.pose.position.x = selected_T_map_lidar(0, 3);
-      pose_msg.pose.position.y = selected_T_map_lidar(1, 3);
-      pose_msg.pose.position.z = selected_T_map_lidar(2, 3);
+      pose_msg.pose.pose.position.x = T_map_imu.translation().x();
+      pose_msg.pose.pose.position.y = T_map_imu.translation().y();
+      pose_msg.pose.pose.position.z = T_map_imu.translation().z();
 
-      Eigen::Quaternionf q(selected_T_map_lidar.block<3, 3>(0, 0));
+      Eigen::Quaterniond q(T_map_imu.linear());
       q.normalize();
-      pose_msg.pose.orientation.x = q.x();
-      pose_msg.pose.orientation.y = q.y();
-      pose_msg.pose.orientation.z = q.z();
-      pose_msg.pose.orientation.w = q.w();
+      pose_msg.pose.pose.orientation.x = q.x();
+      pose_msg.pose.pose.orientation.y = q.y();
+      pose_msg.pose.pose.orientation.z = q.z();
+      pose_msg.pose.pose.orientation.w = q.w();
+      // 配置给出的 IMU 位姿先验，不是 GICP 估计的协方差。
+      pose_msg.pose.covariance = initial_pose_covariance_;
 
+      pending_pose_msg_ = pose_msg;
+      waiting_for_initialization_ = true;
       pose_pub_->publish(pose_msg);
 
       pcl::PointCloud<pcl::PointXYZI> aligned_query;    //变换后的查询点云
@@ -478,7 +558,14 @@ public:
     }
 private:
     rclcpp::Subscription<livox_ros_driver2::msg::CustomMsg>::SharedPtr cloud_sub_;    //点云消息订阅者
-    rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pose_pub_;    //位姿发布者
+    rclcpp::Publisher<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr pose_pub_;
+    rclcpp::Subscription<std_msgs::msg::UInt8>::SharedPtr localization_status_sub_;
+    rclcpp::TimerBase::SharedPtr initial_pose_timer_;
+    Eigen::Isometry3d T_imu_lidar_{Eigen::Isometry3d::Identity()};
+    std::array<double, 36> initial_pose_covariance_{};
+    geometry_msgs::msg::PoseWithCovarianceStamped pending_pose_msg_;
+    bool waiting_for_initialization_{false};
+    bool localization_complete_{false};
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr aligned_cloud_pub_;    //配准后的点云发布者
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr map_cloud_pub_;    //RViz 全局地图发布者
 

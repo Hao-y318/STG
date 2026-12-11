@@ -19,6 +19,7 @@ find_package(teaserpp REQUIRED)
 find_package(small_gicp CONFIG REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
 
 set(SCANCONTEXT_DIR
   ${CMAKE_CURRENT_SOURCE_DIR}/../scancontext/cpp/module/Scancontext)
@@ -37,13 +38,14 @@ ament_target_dependencies(relocation_stg_node
   pcl_conversions
   geometry_msgs
   sensor_msgs
+  std_msgs
 )
 
 install(TARGETS relocation_stg_node
   DESTINATION lib/${PROJECT_NAME}
 )
 
-install(DIRECTORY config
+install(DIRECTORY config launch rviz
   DESTINATION share/${PROJECT_NAME}
 )
 
